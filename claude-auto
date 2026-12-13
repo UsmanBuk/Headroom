@@ -20,6 +20,9 @@ run_profile() {
 [[ $# -ge 1 ]] || { echo "usage: claude-auto <profile> [claude args...]" >&2; exit 2; }
 profile=$(python3 "$AS" start "$@") || exit 2; shift
 export CLAUDE_AUTO_PID=$$
+# The folder a reopened chat starts in, links resolved, as Claude Code's trust screen prints it.
+# autoswitch.py confirm answers that screen for this folder only.
+CLAUDE_AUTO_CWD=$(pwd -P) && export CLAUDE_AUTO_CWD
 # mktemp makes a fresh private directory, so nobody else can plant a switch marker in it.
 CLAUDE_AUTO_DIR=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/claude-auto.XXXXXX") || exit 1
 export CLAUDE_AUTO_DIR

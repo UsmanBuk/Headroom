@@ -5,6 +5,8 @@
   autoswitch.py launch <profile>  print its config dir, then the extra claude args, one per line
   autoswitch.py hook              Stop / StopFailure hook; reads hook JSON on stdin
   autoswitch.py watch <pid> <transcript>   finishes a switch the hook had to put off
+  autoswitch.py confirm <tmux pane> <folder>   answers the screens Claude Code shows a chat reopened
+                                               on another account: trust this folder, copy the chat
 
 The hook only acts inside claude-auto (CLAUDE_AUTO_PID set). When the current account
 is at the threshold, or a reply died on a rate limit, it writes a marker for the
@@ -167,8 +169,115 @@ def watch(pid, transcript_path):
             idle = False
         if idle and pending.exists() and not background_work(processes(), pid, transcript_path):
             pending.rename(marker)
+            spawn_confirm()
             os.kill(pid, signal.SIGTERM)
             return
+
+
+def screen_tail(pane):
+    """The last few lines the tmux pane shows, blank lines left out."""
+    out = subprocess.run(
+        ["tmux", "capture-pane", "-p", "-t", pane],
+        capture_output=True, text=True, timeout=10,
+    ).stdout
+    return [line.strip() for line in out.splitlines() if line.strip()][-16:]
+
+
+def options(lines):
+    """Option lines with the pointer taken off, and the place of the one pointed at.
+    None unless exactly one of them is pointed at."""
+    pointed = [i for i, line in enumerate(lines) if line.startswith("❯")]
+    if len(pointed) != 1:
+        return None
+    return [line.lstrip("❯ ") for line in lines], pointed[0]
+
+
+def wanted(tail, folder):
+    """What to choose on the screen the pane ends with: the screen, the option's place and
+    the pointer's place. None for anything else. A screen counts only whole: its heading,
+    then exactly its own options in order, then the footer as the last line."""
+    if not tail or "enter to confirm" not in tail[-1]:
+        return None
+    two = options(tail[-3:-1])
+    if two:
+        texts, at = two
+        above = tail[:-3]
+        if texts == ["No, exit", "Yes, I trust this folder"]:
+            named = any(a == "Accessing workspace:" and b == folder for a, b in zip(above, above[1:]))
+            return ("trust", 1, at) if folder and named else None
+        if texts == ["Continue", "Go Back"] and any(
+            line.startswith("Copy this session to ") for line in above
+        ):
+            return "copy", 0, at
+    # The account screen's last option names the account and wraps in a narrow pane.
+    for more in (0, 1, 2):
+        got = options(tail[-4 - more:-1])
+        if got and len(got[0]) == 3 + more:
+            texts, at = got
+            if (
+                texts[:2] == ["Exit Claude Code", "Change login"]
+                and texts[2].startswith("Copy to ")
+                and " ".join(texts[2:]).endswith(" and continue")
+                and at <= 2
+                and "This session belongs to another account" in tail[:-4 - more]
+            ):
+                return "account", 2, at
+    return None
+
+
+def confirm(pane, folder):
+    """A chat reopened on another account stops on up to three screens, each with the
+    wrong default for a chat nobody is watching:
+      - "Is this a project you created or one you trust?" (default "No, exit"), when that
+        account has never opened the folder. The chat was already running there on the
+        account it came from, so pick "Yes, I trust this folder", and only when the screen
+        names `folder`, the one the launcher reopens the chat in;
+      - "This session belongs to another account" (default "Exit Claude Code"): pick
+        "Copy to ... and continue";
+      - "Copy this session to ...?" (default "Go Back"): pick "Continue".
+    Presses one key at a time, and only while one of those screens, whole, is the last
+    thing in the pane and has stopped changing. Never picks "Change login". Ends after
+    the last screen, or after 2 minutes."""
+    deadline = time.time() + 120
+    acted, since, before, entered = None, 0.0, None, set()
+    while time.time() < deadline:
+        time.sleep(0.5)
+        try:
+            tail = screen_tail(pane)
+            settled, before = tail == before, tail
+            want = wanted(tail, folder)
+            if not want or not settled:
+                continue
+            screen, target, at = want
+            # Enter goes to each screen once. A second one, sent while a slow screen had
+            # not changed yet, would answer the next screen with its default, which exits.
+            # An arrow that did not show is pressed again after 10 s.
+            if screen in entered or (tail == acted and time.time() - since < 10):
+                continue
+            key = "Enter" if at == target else "Down" if at < target else "Up"
+            subprocess.run(["tmux", "send-keys", "-t", pane, key], timeout=10)
+            acted, since = tail, time.time()
+            if key == "Enter":
+                entered.add(screen)
+                if screen == "copy":
+                    return
+        except (OSError, subprocess.SubprocessError):
+            return
+
+
+def spawn_confirm():
+    """Start `confirm` for this chat's pane. Chats outside tmux keep the screens."""
+    pane = os.environ.get("TMUX_PANE")
+    if pane:
+        # claude-auto reopens the chat in its own folder and passes that folder on
+        folder = os.environ.get("CLAUDE_AUTO_CWD", "")
+        subprocess.Popen(
+            [sys.executable, __file__, "confirm", pane, folder],
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
 
 
 def watcher_running(adir):
@@ -263,6 +372,7 @@ def hook():
         return
     Path(adir, "pending").unlink(missing_ok=True)
     Path(adir, "switch").write_text(line)
+    spawn_confirm()
     # Kill after this hook returns so Claude finishes the turn bookkeeping first.
     subprocess.Popen(
         ["sh", "-c", f"sleep 2; kill -TERM {pid}"],
@@ -275,4 +385,4 @@ def hook():
 
 
 if __name__ == "__main__":
-    {"start": start, "launch": launch, "hook": hook, "watch": watch}[sys.argv[1]](*sys.argv[2:])
+    {"start": start, "launch": launch, "hook": hook, "watch": watch, "confirm": confirm}[sys.argv[1]](*sys.argv[2:])
